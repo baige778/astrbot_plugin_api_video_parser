@@ -321,8 +321,8 @@ def regexp_match_url_from_string(text: str) -> Optional[str]:
     if "b23.tv" in value:
         value = value.split("?", 1)[0]
     if not value.startswith("http"):
-        return f"https://{value}"
-    return value
+        value = f"https://{value}"
+    return _clean_extracted_url(value)
 
 def extract_url_from_event_text(event: AstrMessageEvent) -> Optional[str]:
     # 纯文本只按平台域名匹配；不认识的链接不做跳转探测（避免误触发与多余请求）
@@ -408,11 +408,8 @@ def _is_forward_event(event: AstrMessageEvent) -> bool:
     return False
 
 
-def extract_url_from_json_segments(event: AstrMessageEvent) -> Optional[str]:
-    # 如果是引用/回复消息，只搜索当前消息的纯文本，不搜索引用消息内容
-    if _is_reply_or_quote_event(event):
-        return regexp_match_url_from_string(event.get_message_str() or "")
-
+def _collect_event_texts(event: AstrMessageEvent) -> List[str]:
+    """把事件里可能含链接的文本块都收出来（含卡片 JSON 序列化结果）。"""
     candidates: List[str] = []
     msg_obj = getattr(event, "message_obj", None)
     if msg_obj is not None:
@@ -436,18 +433,23 @@ def extract_url_from_json_segments(event: AstrMessageEvent) -> Optional[str]:
                 except Exception:
                     candidates.append(str(sub))
     raw_msg = getattr(event, "raw_message", None) or getattr(event, "raw", None)
+    if not raw_msg and msg_obj is not None:
+        raw_msg = getattr(msg_obj, "raw_message", None)
     if raw_msg:
         candidates.append(str(raw_msg))
+    return candidates
+
+
+def extract_url_from_json_segments(event: AstrMessageEvent) -> Optional[str]:
+    # 如果是引用/回复消息，只搜索当前消息的纯文本，不搜索引用消息内容
+    if _is_reply_or_quote_event(event):
+        return regexp_match_url_from_string(event.get_message_str() or "")
+
+    candidates: List[str] = _collect_event_texts(event)
     for text in candidates:
         url = regexp_match_url_from_string(text)
         if url:
             return url
-    for text in candidates:
-        url = extract_any_platform_url(text)
-        if url:
-            logger.info(f"video_parser URL from generic resolve: {url}")
-            return url
-    _log_json_component_shape(event)
     return None
 
 
@@ -512,6 +514,11 @@ def _unescape_text(text: str) -> str:
                 .replace("&amp;", "&"))
 
 
+# 短链探测专用线程池：与下载/解析隔离，避免慢探测挤占其它 I/O
+_PROBE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="shortlink-probe"
+)
+
 _SHORTLINK_CACHE: Dict[str, Tuple[float, Optional[str]]] = {}
 _SHORTLINK_LAST: Dict[str, float] = {}
 _SHORTLINK_TTL = 600.0      # 同一地址 10 分钟内复用结果
@@ -537,6 +544,9 @@ def _shortlink_rate_ok(ctx: str) -> bool:
         return False
     _SHORTLINK_LAST[ctx] = now
     return True
+
+
+_ANY_URL_RE = re.compile(r'https?://[^\s"\'<>\\)\]]+')
 
 
 _BAD_URL_HINTS = ("passport.", "/visitor", "/sorry", "/login", "login.", "/signin")
@@ -634,28 +644,65 @@ def _clean_extracted_url(url: str) -> str:
     return cleaned
 
 
-def extract_any_platform_url(text: str, max_probe: int = 3) -> Optional[str]:
-    """从文本里找可解析的平台内容页：先直接匹配，再对陌生链接跳转一次。
+async def resolve_short_link_async(
+    url: str,
+    timeout: float = 4.0,
+    max_hops: int = 4,
+    ctx: str = "",
+    force: bool = False,
+    rate_limited: bool = True,
+) -> Optional[str]:
+    """异步版短链跟随：真正的阻塞请求丢进专用线程池，不占事件循环。"""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _PROBE_EXECUTOR,
+        lambda: resolve_short_link(
+            url,
+            timeout=timeout,
+            max_hops=max_hops,
+            ctx=ctx,
+            force=force,
+            rate_limited=rate_limited,
+        ),
+    )
 
-    只接受能通过平台校验的落点（B站必须 /video/，推特必须 status 页），
-    并排除 passport/login/sorry 之类的跳转中转页。
-    """
+
+def extract_any_platform_url(text: str) -> Optional[str]:
+    """从文本里找受支持平台的**直链**（纯本地判断，不发任何网络请求）。"""
     if not text:
         return None
     cleaned = _unescape_text(text)
-    urls = [_clean_extracted_url(m.group(0)) for m in _ANY_URL_RE.finditer(cleaned)]
-    urls = [u for u in urls if u]
-    for u in urls:
-        if _platform_url_ok(u):
+    for m in _ANY_URL_RE.finditer(cleaned):
+        u = _clean_extracted_url(m.group(0))
+        if u and _platform_url_ok(u):
             return u
+    return None
+
+
+async def extract_generic_url_async(event: AstrMessageEvent, ctx: str = "",
+                                    max_probe: int = 3) -> Optional[str]:
+    """卡片里的陌生短链：异步跟随一次，落在受支持平台内容页才算数。"""
+    if _is_reply_or_quote_event(event):
+        return None
+    texts = _collect_event_texts(event)
+    seen: set = set()
     probed = 0
-    for u in urls:
-        if probed >= max_probe:
-            break
-        probed += 1
-        resolved = resolve_short_link(u)
-        if resolved and _platform_url_ok(resolved):
-            return resolved
+    for text in texts:
+        cleaned = _unescape_text(text)
+        for m in _ANY_URL_RE.finditer(cleaned):
+            u = _clean_extracted_url(m.group(0))
+            if not u or u in seen:
+                continue
+            seen.add(u)
+            if _platform_url_ok(u):
+                return u
+            if probed >= max_probe:
+                continue
+            probed += 1
+            resolved = await resolve_short_link_async(u, ctx=ctx, force=True)
+            if resolved and _platform_url_ok(resolved):
+                logger.info(f"video_parser URL from generic resolve: {resolved}")
+                return resolved
     return None
 
 
@@ -846,6 +893,11 @@ class VideoParserPlugin(Star):
             share_url = extract_url_from_json_segments(event)
             if share_url is not None:
                 logger.info(f"video_parser URL from JSON: {share_url}")
+            else:
+                # 卡片里的陌生短链：异步跟随一次（不阻塞事件循环）
+                share_url = await extract_generic_url_async(
+                    event, ctx=f"{event.get_group_id() or event.get_sender_id()}"
+                )
         if share_url is None:
             return
 
@@ -872,7 +924,7 @@ class VideoParserPlugin(Star):
                 #   跳转成功且是视频页 → 用真实地址
                 #   跳转成功但不是视频页（动态/活动/专栏）→ 静默跳过，不打后端
                 #   跳转失败（网络/被拦）→ 仍交给后端处理，避免误伤正常短链
-                resolved = resolve_short_link(
+                resolved = await resolve_short_link_async(
                     share_url,
                     ctx=f"{event.get_group_id() or event.get_sender_id()}",
                     force=True,
