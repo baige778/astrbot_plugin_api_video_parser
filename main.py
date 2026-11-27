@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AstrBot v4 短视频解析插件 v0.3.29
+AstrBot v4 短视频解析插件 v0.3.30
 """
 from __future__ import annotations
 
@@ -25,6 +25,9 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.message_components import File, Image, Node, Nodes, Plain, Video
 from astrbot.api.star import Context, Star
 
+from .douyin_native import parse_douyin_native
+from .download_core import download_video_to_file as _download_video_core
+
 # ---- 平台定义 ----
 
 # 每个平台: (配置键名, 中文名称, 域名正则列表)
@@ -32,7 +35,7 @@ PLATFORM_CONFIGS: List[Tuple[str, str, List[str]]] = [
     ("douyin", "抖音", [r"v\.douyin\.com", r"www\.iesdouyin\.com", r"www\.douyin\.com"]),
     ("tiktok", "TikTok", [r"vm\.tiktok\.com", r"www\.tiktok\.com"]),
     ("kuaishou", "快手", [r"v\.kuaishou\.com"]),
-    ("bilibili", "B站", [r"www\.bilibili\.com", r"bilibili\.com", r"b23\.tv"]),
+    ("bilibili", "B站", [r"www\.bilibili\.com", r"bilibili\.com", r"b23\.tv", r"bili2233\.cn", r"bili22\.cn", r"bili23\.cn"]),
     ("xiaohongshu", "小红书", [r"www\.xiaohongshu\.com", r"xhslink\.com", r"xhslink\.cn"]),
     ("weibo", "微博", [r"weibo\.com", r"weibo\.cn"]),
     ("xigua", "西瓜视频", [r"v\.ixigua\.com"]),
@@ -92,9 +95,27 @@ def get_platform_for_url(url: str) -> Optional[str]:
     return None
 
 
+_BILI_SHORT_HOSTS = ("b23.tv", "bili2233.cn", "bili22.cn", "bili23.cn")
+
+
+def _is_bilibili_short_url(url: str) -> bool:
+    """是否为 B 站短链域名（看不到目标，需要先跳转）。"""
+    from urllib.parse import urlparse as _urlparse
+    try:
+        host = (_urlparse(url).netloc.rsplit("@", 1)[-1].split(":")[0] or "").lower()
+    except Exception:
+        return False
+    return any(host == h or host.endswith("." + h) for h in _BILI_SHORT_HOSTS)
+
+
 def _is_bilibili_video_url(url: str) -> bool:
-    """检查是否为B站视频链接（/video/BVxxx 或 /video/avxxx 或 b23.tv 短链）"""
-    if "b23.tv" in url:
+    """检查是否为B站视频链接（/video/BVxxx、/video/avxxx，或任意 B 站短链域名）"""
+    from urllib.parse import urlparse as _urlparse
+    try:
+        _host = (_urlparse(url).netloc.rsplit("@", 1)[-1].split(":")[0] or "").lower()
+    except Exception:
+        _host = ""
+    if any(_host == h or _host.endswith("." + h) for h in _BILI_SHORT_HOSTS):
         return True
     from urllib.parse import urlparse
     try:
@@ -295,56 +316,97 @@ def regexp_match_url_from_string(text: str) -> Optional[str]:
     if match is None:
         return None
     value = match.group(0)
+    # JSON 卡片里的链接常带转义斜杠（https:\/\/…），先统一还原
+    value = value.replace("\\/", "/").replace("\\u0026", "&")
     if "b23.tv" in value:
-        value = value.replace(r"\/", "/").split("?", 1)[0]
+        value = value.split("?", 1)[0]
     if not value.startswith("http"):
         return f"https://{value}"
     return value
 
 def extract_url_from_event_text(event: AstrMessageEvent) -> Optional[str]:
+    # 纯文本只按平台域名匹配；不认识的链接不做跳转探测（避免误触发与多余请求）
     return regexp_match_url_from_string(event.get_message_str() or "")
 
-def _is_reply_or_quote_event(event: AstrMessageEvent) -> bool:
-    """检测消息是否包含引用/回复段（QQ reply / forward 等）。"""
+def _seg_type_name(seg: Any) -> str:
+    """取消息段的类型名，兼容 dict / ComponentType 枚举 / 大小写差异。"""
+    raw = None
+    if isinstance(seg, dict):
+        raw = seg.get("type")
+    else:
+        raw = getattr(seg, "type", None)
+    if raw is None:
+        raw = type(seg).__name__
+    if hasattr(raw, "value"):
+        raw = raw.value
+    name = str(raw).strip()
+    if "." in name:
+        name = name.rsplit(".", 1)[-1]
+    return name.strip("<> '\"").lower()
+
+
+def _iter_event_segments(event: AstrMessageEvent):
+    """遍历事件里的消息段：兼容 event 属性与 message_obj.message（AstrBot v4）。"""
+    chains: List[Any] = []
     for attr in ("message_chain", "messages", "message"):
         chain = getattr(event, attr, None)
         if isinstance(chain, list):
-            for seg in chain:
-                seg_type = ""
-                if isinstance(seg, dict):
-                    seg_type = seg.get("type", "")
-                elif hasattr(seg, "type"):
-                    seg_type = str(getattr(seg, "type", ""))
-                if seg_type in ("reply", "quote", "forward"):
-                    return True
-    # 检查 event 是否有 reply 相关属性
+            chains.append(chain)
+    msg_obj = getattr(event, "message_obj", None)
+    if msg_obj is not None:
+        for attr in ("message", "messages", "message_chain"):
+            chain = getattr(msg_obj, attr, None)
+            if isinstance(chain, list):
+                chains.append(chain)
+    for chain in chains:
+        for seg in chain:
+            yield seg
+
+
+def _raw_message_text(event: AstrMessageEvent) -> str:
+    raw = getattr(event, "raw_message", None)
+    if not raw:
+        msg_obj = getattr(event, "message_obj", None)
+        raw = getattr(msg_obj, "raw_message", None) if msg_obj is not None else None
+    return str(raw or "")
+
+
+_REPLY_SEG_TYPES = ("reply", "quote")
+_FORWARD_SEG_TYPES = ("forward", "node", "nodes", "node_list")
+
+
+def _is_reply_or_quote_event(event: AstrMessageEvent) -> bool:
+    """检测消息是否包含引用/回复段（QQ Reply / Forward 等，含 AstrBot v4 结构）。"""
+    for seg in _iter_event_segments(event):
+        name = _seg_type_name(seg)
+        if name in _REPLY_SEG_TYPES or name in _FORWARD_SEG_TYPES:
+            return True
+        if type(seg).__name__.lower() in ("reply", "forward", "nodes", "node"):
+            return True
     for attr in ("reply", "reply_id", "quote_message"):
         if getattr(event, attr, None):
             return True
+    raw = _raw_message_text(event)
+    if "[CQ:reply," in raw or "[CQ:forward," in raw:
+        return True
     return False
 
-def _is_forward_event(event: AstrMessageEvent) -> bool:
-    """检测是否为合并转发消息（群聊的聊天记录）。
 
-    转发节点内含他人历史消息/已解析链接，整体跳过避免二次解析刷屏。"""
-    if str(getattr(event, "message_type", "") or "").lower() in ("forward", "node"):
+def _is_forward_event(event: AstrMessageEvent) -> bool:
+    """检测是否为合并转发消息（群聊聊天记录），整体跳过避免二次解析。"""
+    if str(getattr(event, "message_type", "") or "").lower() in ("forward", "node", "node_list"):
         return True
     if getattr(event, "node_list", None):
         return True
-    for attr in ("message_chain", "messages", "message"):
-        chain = getattr(event, attr, None)
-        if isinstance(chain, list):
-            for seg in chain:
-                if isinstance(seg, (Nodes, Node)):
-                    return True
-                seg_type = ""
-                if isinstance(seg, dict):
-                    seg_type = str(seg.get("type", ""))
-                elif hasattr(seg, "type"):
-                    seg_type = str(getattr(seg, "type", ""))
-                if seg_type.lower() in ("node", "nodes", "forward", "node_list"):
-                    return True
+    for seg in _iter_event_segments(event):
+        if type(seg).__name__.lower() in ("forward", "nodes", "node"):
+            return True
+        if _seg_type_name(seg) in _FORWARD_SEG_TYPES:
+            return True
+    if "[CQ:forward," in _raw_message_text(event):
+        return True
     return False
+
 
 def extract_url_from_json_segments(event: AstrMessageEvent) -> Optional[str]:
     # 如果是引用/回复消息，只搜索当前消息的纯文本，不搜索引用消息内容
@@ -380,7 +442,222 @@ def extract_url_from_json_segments(event: AstrMessageEvent) -> Optional[str]:
         url = regexp_match_url_from_string(text)
         if url:
             return url
+    for text in candidates:
+        url = extract_any_platform_url(text)
+        if url:
+            logger.info(f"video_parser URL from generic resolve: {url}")
+            return url
+    _log_json_component_shape(event)
     return None
+
+
+def _log_json_component_shape(event: AstrMessageEvent) -> None:
+    """消息里带 Json 卡片却没提取到链接时，打印结构，便于后续适配新卡片类型。"""
+    try:
+        chain = getattr(event, "message_chain", None) or getattr(event, "messages", None)
+        if not isinstance(chain, list):
+            return
+        for seg in chain:
+            seg_type = ""
+            data = None
+            if isinstance(seg, dict):
+                seg_type = str(seg.get("type") or "")
+                data = seg.get("data")
+            else:
+                seg_type = str(getattr(seg, "type", "") or "")
+                data = getattr(seg, "data", None)
+            if seg_type.lower() not in ("json", "xml", "card"):
+                continue
+            shape = ""
+            if isinstance(data, dict):
+                shape = f"keys={list(data)[:10]} len={len(json.dumps(data, default=str))}"
+            else:
+                shape = f"type={type(data).__name__} len={len(str(data or ''))}"
+            sample = str(data)[:300].replace("\n", " ")
+            logger.warning(f"video_parser card without url: {seg_type} {shape} sample={sample}")
+    except Exception as exc:  # noqa: BLE001 - 诊断失败不影响主流程
+        logger.warning(f"video_parser card shape log failed: {exc}")
+
+
+def _host_of(url: str) -> str:
+    try:
+        return (urllib.parse.urlsplit(url).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _host_is_blocked(host: str) -> bool:
+    """解析到内网/回环地址的主机一律不跟，避免被卡片里的链接当跳板。"""
+    import ipaddress
+    import socket
+    if not host:
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return True
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return True
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+            return True
+    return False
+
+
+def _unescape_text(text: str) -> str:
+    return (text.replace("\\/", "/").replace("\\u0026", "&")
+                .replace("&amp;", "&"))
+
+
+_SHORTLINK_CACHE: Dict[str, Tuple[float, Optional[str]]] = {}
+_SHORTLINK_LAST: Dict[str, float] = {}
+_SHORTLINK_TTL = 600.0      # 同一地址 10 分钟内复用结果
+_SHORTLINK_INTERVAL = 60.0  # 同一会话每分钟最多探测一次
+
+
+def _shortlink_cache_get(url: str) -> Tuple[bool, Optional[str]]:
+    item = _SHORTLINK_CACHE.get(url)
+    if item and time.time() - item[0] < _SHORTLINK_TTL:
+        return True, item[1]
+    return False, None
+
+
+def _shortlink_cache_set(url: str, value: Optional[str]) -> None:
+    if len(_SHORTLINK_CACHE) > 200:
+        _SHORTLINK_CACHE.clear()
+    _SHORTLINK_CACHE[url] = (time.time(), value)
+
+
+def _shortlink_rate_ok(ctx: str) -> bool:
+    now = time.time()
+    if now - _SHORTLINK_LAST.get(ctx, 0.0) < _SHORTLINK_INTERVAL:
+        return False
+    _SHORTLINK_LAST[ctx] = now
+    return True
+
+
+_BAD_URL_HINTS = ("passport.", "/visitor", "/sorry", "/login", "login.", "/signin")
+
+
+def _looks_like_content(url: str) -> bool:
+    low = url.lower()
+    return not any(h in low for h in _BAD_URL_HINTS)
+
+
+def _is_canonical_bilibili_video(url: str) -> bool:
+    """严格判定：必须是 bilibili.com 域下的 /video/BV… 或 /video/av…（短链不算）。"""
+    from urllib.parse import urlparse as _urlparse
+    try:
+        parsed = _urlparse(url)
+    except Exception:
+        return False
+    host = (parsed.netloc.rsplit("@", 1)[-1].split(":")[0] or "").lower()
+    if not (host == "bilibili.com" or host.endswith(".bilibili.com")):
+        return False
+    parts = parsed.path.strip("/").split("/")
+    return len(parts) >= 2 and parts[0] == "video" and (
+        parts[1].startswith("BV") or parts[1].startswith("av")
+    )
+
+
+def _platform_url_ok(url: str) -> bool:
+    """落点是否为可解析的平台内容（B站要求具体视频页，短链不算）。"""
+    platform = get_platform_for_url(url)
+    if not platform or not _looks_like_content(url):
+        return False
+    if platform == "bilibili":
+        return _is_canonical_bilibili_video(url)
+    if platform == "twitter":
+        return _is_twitter_video_url(url)
+    return True
+
+
+def resolve_short_link(url: str, timeout: float = 4.0, max_hops: int = 4, ctx: str = "",
+                       force: bool = False, rate_limited: bool = True) -> Optional[str]:
+    """跟随跳转直到落在"可解析的平台内容页"；否则返回 None。
+
+    - force=True：即使是已知平台域名（如 bili2233.cn 短链）也强制跳转，拿到真实落点；
+    - rate_limited=True：同一会话每分钟最多探测一次，防刷；
+    - 结果（成功/失败）缓存 10 分钟，避免重复探测。
+    """
+    cache_key = ("force:" if force else "") + url
+    cached, value = _shortlink_cache_get(cache_key)
+    if cached:
+        return value
+    if rate_limited and ctx and not _shortlink_rate_ok(ctx):
+        logger.info(f"video_parser shortlink probe skipped by rate limit: {url}")
+        return None
+    if not force and get_platform_for_url(url):
+        return url
+
+    current = url
+    for _ in range(max_hops):
+        if _host_is_blocked(_host_of(current)):
+            _shortlink_cache_set(cache_key, None)
+            return None
+        try:
+            req = urllib.request.Request(
+                current, headers={"User-Agent": IMG_DOWNLOAD_HEADERS["User-Agent"], "Accept": "*/*"}
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                final = resp.geturl() or current
+        except Exception as exc:
+            logger.info(f"video_parser shortlink resolve failed: {type(exc).__name__} {url}")
+            _shortlink_cache_set(cache_key, None)
+            return None
+        if _platform_url_ok(final):
+            logger.info(f"video_parser shortlink resolved: {url} -> {final}")
+            _shortlink_cache_set(cache_key, final)
+            return final
+        if final == current:
+            logger.info(f"video_parser shortlink dead end: {url} -> {final}")
+            _shortlink_cache_set(cache_key, None)
+            return None
+        current = final
+    _shortlink_cache_set(cache_key, None)
+    return None
+
+
+_URL_TAIL_JUNK = "\"',;，。)）】」》>]}\n\t "
+
+
+def _clean_extracted_url(url: str) -> str:
+    """去掉从 JSON/文本里带出来的尾部标点，例如 b23.tv/xxx', 。"""
+    if not url:
+        return url
+    cleaned = url.strip()
+    while cleaned and cleaned[-1] in _URL_TAIL_JUNK:
+        cleaned = cleaned[:-1]
+    return cleaned
+
+
+def extract_any_platform_url(text: str, max_probe: int = 3) -> Optional[str]:
+    """从文本里找可解析的平台内容页：先直接匹配，再对陌生链接跳转一次。
+
+    只接受能通过平台校验的落点（B站必须 /video/，推特必须 status 页），
+    并排除 passport/login/sorry 之类的跳转中转页。
+    """
+    if not text:
+        return None
+    cleaned = _unescape_text(text)
+    urls = [_clean_extracted_url(m.group(0)) for m in _ANY_URL_RE.finditer(cleaned)]
+    urls = [u for u in urls if u]
+    for u in urls:
+        if _platform_url_ok(u):
+            return u
+    probed = 0
+    for u in urls:
+        if probed >= max_probe:
+            break
+        probed += 1
+        resolved = resolve_short_link(u)
+        if resolved and _platform_url_ok(resolved):
+            return resolved
+    return None
+
 
 def parse_remote_file_size_from_headers(headers: Mapping[str, str]) -> int | None:
     content_range = str(headers.get("Content-Range") or "").strip()
@@ -406,85 +683,9 @@ def build_remote_file_metadata_requests(file_url: str) -> List[urllib.request.Re
     ]
 
 
-def _probe_video_range(url: str, timeout: float) -> Tuple[int, bool]:
-    """Range: bytes=0-0 探测文件总大小与分片支持，失败返回 (0, False)。"""
-    headers = VIDEO_REFERER_HEADERS if _needs_referer(url) else VIDEO_HEADERS
-    req = urllib.request.Request(url, headers={**headers, "Range": "bytes=0-0"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = int(getattr(resp, "status", 200))
-            total = parse_remote_file_size_from_headers(resp.headers) or 0
-            return total, status == 206 and total > 0
-    except Exception:
-        return 0, False
-
-
-def _download_video_single(url: str, dest_path: str, timeout: float) -> int:
-    headers = VIDEO_REFERER_HEADERS if _needs_referer(url) else VIDEO_HEADERS
-    req = urllib.request.Request(url, headers=headers)
-    written = 0
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        with open(dest_path, "wb") as fh:
-            while True:
-                chunk = resp.read(512 * 1024)
-                if not chunk:
-                    break
-                fh.write(chunk)
-                written += len(chunk)
-    return written
-
-
-def _download_video_segment(
-    url: str, dest_path: str, start: int, end: int, timeout: float
-) -> None:
-    headers = VIDEO_REFERER_HEADERS if _needs_referer(url) else VIDEO_HEADERS
-    req = urllib.request.Request(
-        url, headers={**headers, "Range": f"bytes={start}-{end}"}
-    )
-    expected = end - start + 1
-    written = 0
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        if int(getattr(resp, "status", 200)) != 206:
-            raise RuntimeError(f"分段请求未返回 206: {getattr(resp, 'status', 200)}")
-        with open(dest_path, "r+b") as fh:
-            fh.seek(start)
-            while True:
-                chunk = resp.read(512 * 1024)
-                if not chunk:
-                    break
-                fh.write(chunk)
-                written += len(chunk)
-    if written != expected:
-        raise RuntimeError(f"分段不完整: {written}/{expected}")
-
-
-def download_video_to_file(url: str, dest_path: str, timeout_ms: int) -> int:
-    """带防盗链 Referer 下载视频到本地文件；大文件自动并发分片，返回写入字节数。"""
-    timeout = timeout_ms / 1000.0
-    total, supports_range = _probe_video_range(url, min(timeout, 10.0))
-    if not supports_range or total < SEG_MIN_FILE_BYTES:
-        return _download_video_single(url, dest_path, timeout)
-
-    workers = min(SEG_MAX_WORKERS, max(2, -(-total // SEG_TARGET_BYTES)))
-    step = -(-total // workers)
-    ranges = [(s, min(s + step, total) - 1) for s in range(0, total, step)]
-
-    with open(dest_path, "wb") as fh:
-        fh.truncate(total)
-
-    def fetch(start: int, end: int) -> None:
-        seg_timeout = max(15.0, (end - start + 1) / SEG_MIN_SPEED_BPS)
-        try:
-            _download_video_segment(url, dest_path, start, end, seg_timeout)
-        except Exception as exc:
-            logger.warning(f"video_parser segment {start}-{end} retry: {exc}")
-            _download_video_segment(url, dest_path, start, end, seg_timeout)
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as pool:
-        futures = [pool.submit(fetch, s, e) for s, e in ranges]
-        for fut in futures:
-            fut.result()
-    return total
+def download_video_to_file(urls: Any, dest_path: str, timeout_ms: int) -> int:
+    """多镜像择优 + 断流换镜像续传（实现见 download_core.py）。"""
+    return _download_video_core(urls, dest_path, timeout_ms)
 
 
 def _guess_video_suffix(url: str) -> str:
@@ -624,7 +825,7 @@ class VideoParserPlugin(Star):
             if is_platform_enabled(self.config, key)
         ]
         logger.info(
-            f"video_parser v0.3.29 initialized: "
+            f"video_parser v0.3.30 initialized: "
             f"api={self.parser_api_base_url} "
             f"max_size={self.video_max_size_mb}MB "
             f"login_poll_timeout={self.douyin_login_poll_timeout}s "
@@ -665,9 +866,30 @@ class VideoParserPlugin(Star):
             )
             return
 
-        if platform_key == "bilibili" and not _is_bilibili_video_url(share_url):
-            logger.info(f"video_parser skip non-video bilibili url: {share_url}")
-            return
+        if platform_key == "bilibili":
+            if _is_bilibili_short_url(share_url):
+                # 短链看不到目标：先跳一次再判断
+                #   跳转成功且是视频页 → 用真实地址
+                #   跳转成功但不是视频页（动态/活动/专栏）→ 静默跳过，不打后端
+                #   跳转失败（网络/被拦）→ 仍交给后端处理，避免误伤正常短链
+                resolved = resolve_short_link(
+                    share_url,
+                    ctx=f"{event.get_group_id() or event.get_sender_id()}",
+                    force=True,
+                    rate_limited=False,
+                )
+                if resolved:
+                    if not _is_canonical_bilibili_video(resolved):
+                        logger.info(
+                            f"video_parser skip bilibili shortlink to non-video: {share_url} -> {resolved}"
+                        )
+                        return
+                    share_url = resolved
+                else:
+                    logger.info(f"video_parser shortlink unresolved, fallback to backend: {share_url}")
+            if not _is_bilibili_video_url(share_url):
+                logger.info(f"video_parser skip non-video bilibili url: {share_url}")
+                return
 
         if platform_key == "twitter" and not _is_twitter_video_url(share_url):
             logger.info(f"video_parser skip non-status twitter url: {share_url}")
@@ -1426,6 +1648,7 @@ class VideoParserPlugin(Star):
             yield event.plain_result(self.video_sending_message)
 
         video_url = str(data.get("video_url") or "").strip()
+        mirror_urls = data.get("video_url_list") or video_url
 
         try:
             file_size = await self._get_remote_file_size(video_url)
@@ -1452,7 +1675,7 @@ class VideoParserPlugin(Star):
             loop.run_in_executor(
                 None,
                 lambda: download_video_to_file(
-                    video_url, tmp_path, self.request_timeout_ms
+                    mirror_urls, tmp_path, self.request_timeout_ms
                 ),
             )
         )
@@ -1545,6 +1768,7 @@ class VideoParserPlugin(Star):
         """QQ 官方机器人视频：不使用合并转发，按独立开关逐条发送。"""
         cfg = self._qq_official
         video_url = str(data.get("video_url") or "").strip()
+        mirror_urls = data.get("video_url_list") or video_url
 
         try:
             file_size = await self._get_remote_file_size(video_url)
@@ -1570,7 +1794,7 @@ class VideoParserPlugin(Star):
             loop.run_in_executor(
                 None,
                 lambda: download_video_to_file(
-                    video_url, tmp_path, self.request_timeout_ms
+                    mirror_urls, tmp_path, self.request_timeout_ms
                 ),
             )
         )
@@ -1630,19 +1854,43 @@ class VideoParserPlugin(Star):
             f"?url={urllib.parse.quote(share_url, safe='')}"
         )
         loop = asyncio.get_running_loop()
-        payload, _status = await loop.run_in_executor(
-            None, lambda: request_json(full_url, timeout_ms=self.parse_timeout_ms)
-        )
-        result = ensure_dict(payload)
-        code = int(result.get("code") or 0)
-        if code != 200:
-            error_msg = str(result.get("msg") or "")
-            if is_video_deleted_error(error_msg):
-                raise VideoDeletedError(
-                    f"video deleted: {error_msg} (code={code})"
+        try:
+            payload, _status = await loop.run_in_executor(
+                None, lambda: request_json(full_url, timeout_ms=self.parse_timeout_ms)
+            )
+            result = ensure_dict(payload)
+            code = int(result.get("code") or 0)
+            if code != 200:
+                error_msg = str(result.get("msg") or "")
+                if is_video_deleted_error(error_msg):
+                    raise VideoDeletedError(
+                        f"video deleted: {error_msg} (code={code})"
+                    )
+                raise RuntimeError(f"parser error: {error_msg} ({code})")
+            return ensure_dict(result.get("data"))
+        except VideoDeletedError:
+            raise
+        except Exception as exc:
+            # 抖音：后端失败（风控/宕机/超时）时插件就地兜底，恒开、无开关
+            if get_platform_for_url(share_url) == "douyin":
+                logger.warning(
+                    f"video_parser backend failed, try native fallback: {exc}"
                 )
-            raise RuntimeError(f"parser error: {error_msg} ({code})")
-        return ensure_dict(result.get("data"))
+                try:
+                    native = await loop.run_in_executor(
+                        None,
+                        lambda: parse_douyin_native(
+                            share_url,
+                            timeout=max(6.0, self.request_timeout_ms / 1000.0),
+                        ),
+                    )
+                except Exception as native_exc:
+                    logger.warning(f"video_parser native fallback error: {native_exc}")
+                    native = None
+                if native:
+                    logger.info("video_parser native fallback ok")
+                    return native
+            raise
 
     async def _get_remote_file_size(self, file_url: str) -> int:
         loop = asyncio.get_running_loop()
