@@ -34,41 +34,49 @@ AstrBot v4 插件，调用外部解析 API 解析短视频/图集分享链接，
 
 ## 📋 支持的平台（28 个）
 
-| 平台 | 域名 | 配置键 |
-|------|------|--------|
-| 抖音 | v.douyin.com, www.douyin.com | `platform_douyin` |
-| **视频号** | **weixin.qq.com, channels.weixin.qq.com** | **`platform_channels`** |
-| TikTok | vm.tiktok.com, www.tiktok.com | `platform_tiktok` |
-| 快手 | v.kuaishou.com | `platform_kuaishou` |
-| B站 | bilibili.com, b23.tv, bili2233.cn | `platform_bilibili` |
-| 小红书 | xhslink.com, www.xiaohongshu.com | `platform_xiaohongshu` |
-| 微博 | weibo.com, weibo.cn | `platform_weibo` |
-| 西瓜视频 | v.ixigua.com | `platform_xigua` |
-| 微视 | isee.weishi.qq.com | `platform_weishi` |
-| 皮皮虾 | h5.pipix.com | `platform_pipixia` |
-| 皮皮搞笑 | h5.pipigx.com, share.xiaochuankeji.cn | `platform_pipigx` |
-| 火山小视频 | share.huoshan.com | `platform_huoshan` |
-| 梨视频 | www.pearvideo.com | `platform_pear` |
-| 好看视频 | haokan.baidu.com | `platform_haokan` |
-| 虎牙 | v.huya.com | `platform_huya` |
-| AcFun | www.acfun.cn | `platform_acfun` |
-| 美拍 | meipai.com | `platform_meipai` |
-| 逗拍 | doupai.cc | `platform_doupai` |
-| 全民K歌 | kg.qq.com | `platform_quanminkge` |
-| 6间房 | 6.cn | `platform_sixroom` |
-| 新片场 | xinpianchang.com | `platform_xinpianchang` |
-| Twitter/X | x.com, twitter.com, t.co | `platform_twitter` |
-| 最右 | izuiyou.com | `platform_zuiyou` |
-| 央视网 | tv.cctv.com, cctv.com | `platform_cctv` |
-| 搜狐视频 | tv.sohu.com | `platform_sohu` |
-| 腾讯视频 | v.qq.com | `platform_tencent_video` |
-| 绿洲 | weibo.cn | `platform_lvzhou` |
-| 度小视 | quanmin.baidu.com | `platform_duxiao` |
+| 平台 | 域名 | 配置键 | 后端支持 |
+|------|------|--------|----------|
+| 抖音 | v.douyin.com, www.douyin.com | `platform_douyin` | ✅ |
+| **视频号** | **weixin.qq.com, channels.weixin.qq.com** | **`platform_channels`** | ✅ |
+| TikTok | vm.tiktok.com, www.tiktok.com | `platform_tiktok` | ❌ 暂不支持 |
+| 快手 | v.kuaishou.com | `platform_kuaishou` | ✅ |
+| B站 | bilibili.com, b23.tv, bili2233.cn | `platform_bilibili` | ✅ |
+| 小红书 | xhslink.com, www.xiaohongshu.com | `platform_xiaohongshu` | ✅ |
+| 微博 | weibo.com, weibo.cn | `platform_weibo` | ✅ |
+| 西瓜视频 | v.ixigua.com | `platform_xigua` | ✅ |
+| 微视 | isee.weishi.qq.com | `platform_weishi` | ✅ |
+| 皮皮虾 | h5.pipix.com | `platform_pipixia` | ✅ |
+| 皮皮搞笑 | h5.pipigx.com, share.xiaochuankeji.cn | `platform_pipigx` | ✅ |
+| 火山小视频 | share.huoshan.com | `platform_huoshan` | ❌ 暂不支持 |
+| 梨视频 | www.pearvideo.com | `platform_pear` | ✅ |
+| 好看视频 | haokan.baidu.com | `platform_haokan` | ✅ |
+| 虎牙 | v.huya.com | `platform_huya` | ✅ |
+| AcFun | www.acfun.cn | `platform_acfun` | ✅ |
+| 美拍 | meipai.com | `platform_meipai` | ✅ |
+| 逗拍 | doupai.cc | `platform_doupai` | ✅ |
+| 全民K歌 | kg.qq.com | `platform_quanminkge` | ✅ |
+| 6间房 | 6.cn | `platform_sixroom` | ✅ |
+| 新片场 | xinpianchang.com | `platform_xinpianchang` | ✅ |
+| Twitter/X | x.com, twitter.com, t.co | `platform_twitter` | ✅ |
+| 最右 | izuiyou.com | `platform_zuiyou` | ❌ 暂不支持 |
+| 央视网 | tv.cctv.com, cctv.com | `platform_cctv` | ✅ |
+| 搜狐视频 | tv.sohu.com | `platform_sohu` | ✅ |
+| 腾讯视频 | v.qq.com | `platform_tencent_video` | ✅ |
+| 绿洲 | weibo.cn | `platform_lvzhou` | ✅ |
+| 度小视 | quanmin.baidu.com | `platform_duxiao` | ❌ 暂不支持 |
+
+> **平台口径说明（v0.3.32）**：插件共 **28 个平台开关**，其中 **24 个**可由后端
+> [parse-video-py](https://github.com/baige778/parse-video-py) **v0.0.18** 解析；另有 **4 个**
+> （TikTok、火山小视频、最右、度小视）插件能识别链接，但后端暂无对应路由，发送后会提示不支持。
+> 后端可解析平台共 **26 个**（含微信视频号），其域名已全部被本插件覆盖。
+> 另需注意：后端 `platform_quanminkge` 对应全民K歌，`huoshan`/`duxiao`/`zuiyou` 与后端的
+> 全民小视频（`xspshare.baidu.com`）、最右（`share.xiaochuankeji.cn`）域名并不重合，
+> 因此这三个开关命中链接时不会进入后端解析。
 
 ## 🧪 平台测试状态
 
 | 平台 | 内容类型 | 测试状态 |
-|------|----------|----------|
+|------|------|--------|----------|
 | 抖音 | 视频、图集 | ✅ 已测试 |
 | 快手 | 视频 | ✅ 已测试 |
 | B站 | 视频 | ✅ 已测试 |
@@ -83,7 +91,7 @@ AstrBot v4 插件，调用外部解析 API 解析短视频/图集分享链接，
 微信视频号**没有稳定的免登录取流接口**，使用前需让后端完成一次登录，二选一：
 
 | 方式 | 后端接口 | 说明 |
-|------|----------|------|
+|------|------|--------|----------|
 | **元宝扫码（推荐）** | `GET /yuanbao/login/qrcode` | 纯 HTTP 换取直链，登录态落盘 `data/yuanbao_cookies.txt`，重启不丢；也可用环境变量 `PARSE_VIDEO_PY_CHANNELS_YUANBAO_COOKIE` 直接提供 Cookie |
 | 视频号网页端扫码 | `GET /channels/login/qrcode` | 常驻登录态浏览器兜底，profile 持久化复用 |
 
