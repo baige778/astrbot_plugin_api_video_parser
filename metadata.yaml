@@ -9,9 +9,6 @@ author: baige778
 version: 0.3.32
 support_platforms:
   - aiocqhttp
-  - wecom
-  - telegram
-  - weixin_oc
   - qq_official
   - qq_official_webhook
 repo: https://github.com/baige778/astrbot_plugin_api_video_parser
