@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import time
 import traceback
@@ -203,6 +204,8 @@ DEFAULT_LOGIN_POLL_INTERVAL = 3
 
 # NapCat 合并转发（伪造转发）里视频上传的硬上限（字节），超过则改用「文件」节点绕开
 NAPCAT_FORWARD_VIDEO_MAX_BYTES = 100 * 1024 * 1024
+# QQ 群视频约 15 分钟硬上限，超过后消息能发出但点开提示「资源已过期」，留 1 分钟余量
+QQ_PLAYABLE_MAX_VIDEO_SECONDS = 14 * 60
 
 # 视频分片下载：文件 >= SEG_MIN_FILE_BYTES 且 CDN 支持 Range 时并发分片，
 # 片数按实际大小自动推导（每片约 SEG_TARGET_BYTES，封顶 SEG_MAX_WORKERS）
@@ -779,6 +782,36 @@ async def _delayed_remove(path: str, delay: float = 120.0) -> None:
         os.remove(path)
     except OSError:
         pass
+
+def _probe_mp4_duration_seconds(path: str) -> Optional[float]:
+    """从 MP4 文件头读取时长（秒）；读不到返回 None，不影响发送。"""
+    try:
+        size = os.path.getsize(path)
+        if size < 16:
+            return None
+        with open(path, "rb") as fh:
+            data = fh.read(min(size, 4 * 1024 * 1024))
+        i = data.find(b"mvhd")
+        if i == -1:
+            tail = min(size, 1024 * 1024)
+            with open(path, "rb") as fh:
+                fh.seek(max(0, size - tail))
+                data = fh.read(tail)
+            i = data.rfind(b"mvhd")
+            if i == -1 or i + 36 > len(data):
+                return None
+        ver = data[i + 4]
+        if ver == 0:
+            ts, dur = struct.unpack(">II", data[i + 16:i + 24])
+        else:
+            ts = struct.unpack(">I", data[i + 24:i + 28])[0]
+            dur = struct.unpack(">Q", data[i + 28:i + 36])[0]
+        if ts and dur:
+            return dur / ts
+    except Exception:  # noqa: BLE001 - 时长只是辅助判断，失败就按可播处理
+        pass
+    return None
+
 
 def ensure_dict(value: Any) -> Dict[str, Any]:
     return value if isinstance(value, dict) else {}
@@ -1782,7 +1815,14 @@ class VideoParserPlugin(Star):
 
         # NapCat 合并转发里视频上传有 100MB 硬限制，超过则改用「文件」节点绕开；
         # 普通发送走 NT 内核视频通道，无此限制，仍按视频发送。
-        oversized_for_forward = downloaded > NAPCAT_FORWARD_VIDEO_MAX_BYTES
+        video_duration_s = _probe_mp4_duration_seconds(tmp_path)
+        oversized_for_forward = downloaded > NAPCAT_FORWARD_VIDEO_MAX_BYTES or (
+            video_duration_s is not None and video_duration_s > QQ_PLAYABLE_MAX_VIDEO_SECONDS
+        )
+        if oversized_for_forward and downloaded <= NAPCAT_FORWARD_VIDEO_MAX_BYTES:
+            logger.info(
+                f"video_parser too long for QQ video ({video_duration_s:.0f}s), send as file"
+            )
         video_filename = os.path.basename(tmp_path)
 
         if self.video_merge_message:
@@ -1811,7 +1851,10 @@ class VideoParserPlugin(Star):
             # 避免文字与视频混在同一消息链中被视频覆盖丢失
             if title_author_text:
                 yield event.plain_result(title_author_text)
-            yield event.chain_result([Video.fromFileSystem(tmp_path)])
+            if oversized_for_forward:
+                yield event.chain_result([File(name=video_filename, file=tmp_path)])
+            else:
+                yield event.chain_result([Video.fromFileSystem(tmp_path)])
 
         # 延迟清理临时文件，给 napcat 留出上传时间
         asyncio.create_task(_delayed_remove(tmp_path))
