@@ -34,6 +34,7 @@ from .download_core import download_video_to_file as _download_video_core
 # 每个平台: (配置键名, 中文名称, 域名正则列表)
 PLATFORM_CONFIGS: List[Tuple[str, str, List[str]]] = [
     ("douyin", "抖音", [r"v\.douyin\.com", r"www\.iesdouyin\.com", r"www\.douyin\.com"]),
+    ("channels", "视频号", [r"weixin\.qq\.com", r"channels\.weixin\.qq\.com"]),
     ("tiktok", "TikTok", [r"vm\.tiktok\.com", r"www\.tiktok\.com"]),
     ("kuaishou", "快手", [r"v\.kuaishou\.com"]),
     ("bilibili", "B站", [r"www\.bilibili\.com", r"bilibili\.com", r"b23\.tv", r"bili2233\.cn", r"bili22\.cn", r"bili23\.cn"]),

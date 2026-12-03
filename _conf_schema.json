@@ -90,6 +90,13 @@
     "default": true,
     "hint": "是否开启抖音视频/图集解析。"
   },
+  "platform_channels": {
+    "type": "bool",
+    "description": "视频号",
+    "collapsed": true,
+    "default": true,
+    "hint": "是否开启微信视频号解析。需后端 parse-video-py 完成视频号登录（元宝 Cookie 或扫码视频号网页端）。"
+  },
   "platform_tiktok": {
     "type": "bool",
     "description": "TikTok",
