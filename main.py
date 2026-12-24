@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-AstrBot v4 短视频解析插件 v0.3.33
+AstrBot v4 短视频解析插件 v0.3.34
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -39,7 +40,7 @@ PLATFORM_CONFIGS: List[Tuple[str, str, List[str]]] = [
     ("kuaishou", "快手", [r"v\.kuaishou\.com"]),
     ("bilibili", "B站", [r"www\.bilibili\.com", r"bilibili\.com", r"b23\.tv", r"bili2233\.cn", r"bili22\.cn", r"bili23\.cn"]),
     ("xiaohongshu", "小红书", [r"www\.xiaohongshu\.com", r"xhslink\.com", r"xhslink\.cn"]),
-    ("weibo", "微博", [r"weibo\.com", r"weibo\.cn"]),
+    ("weibo", "微博", [r"weibo\.com"]),
     ("xigua", "西瓜视频", [r"v\.ixigua\.com"]),
     ("weishi", "微视", [r"isee\.weishi\.qq\.com"]),
     ("pipixia", "皮皮虾", [r"h5\.pipix\.com"]),
@@ -195,7 +196,7 @@ DEFAULT_PARSER_API_BASE_URL = "http://192.168.5.116:8000"
 DEFAULT_VIDEO_MAX_SIZE_MB = 50
 DEFAULT_TIMEOUT_MS = 15000
 # 解析请求专用超时：抖音风控触发兜底解析较慢（可达 20-60 秒），独立放宽
-DEFAULT_PARSE_TIMEOUT_MS = 30000
+DEFAULT_PARSE_TIMEOUT_MS = 60000
 DEFAULT_UNTITLED_TITLE = "未命名"
 DEFAULT_UNKNOWN_AUTHOR = "未知作者"
 DEFAULT_VIDEO_DELETED_MESSAGE = "该视频已被邪恶势力处理！！！"
@@ -547,6 +548,13 @@ def _shortlink_rate_ok(ctx: str) -> bool:
     if now - _SHORTLINK_LAST.get(ctx, 0.0) < _SHORTLINK_INTERVAL:
         return False
     _SHORTLINK_LAST[ctx] = now
+    if len(_SHORTLINK_LAST) > 1024:
+        cutoff = now - _SHORTLINK_INTERVAL
+        for key, ts in list(_SHORTLINK_LAST.items()):
+            if ts <= cutoff:
+                _SHORTLINK_LAST.pop(key, None)
+        while len(_SHORTLINK_LAST) > 1024:
+            _SHORTLINK_LAST.pop(next(iter(_SHORTLINK_LAST)))
     return True
 
 
@@ -589,6 +597,17 @@ def _platform_url_ok(url: str) -> bool:
     return True
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """短链逐跳跟随，确保每个跳转目标请求前都经过安全检查。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+_REDIRECT_CODES = {301, 302, 303, 307, 308}
+
+
 def resolve_short_link(url: str, timeout: float = 4.0, max_hops: int = 4, ctx: str = "",
                        force: bool = False, rate_limited: bool = True) -> Optional[str]:
     """跟随跳转直到落在"可解析的平台内容页"；否则返回 None。
@@ -614,12 +633,29 @@ def resolve_short_link(url: str, timeout: float = 4.0, max_hops: int = 4, ctx: s
             return None
         try:
             req = urllib.request.Request(
-                current, headers={"User-Agent": IMG_DOWNLOAD_HEADERS["User-Agent"], "Accept": "*/*"}
+                current,
+                headers={"User-Agent": IMG_DOWNLOAD_HEADERS["User-Agent"], "Accept": "*/*"},
             )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                final = resp.geturl() or current
+            try:
+                with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
+                    final = resp.geturl() or current
+                    status = int(getattr(resp, "status", 200))
+                    location = resp.headers.get("Location")
+            except urllib.error.HTTPError as exc:
+                status = int(exc.code)
+                location = exc.headers.get("Location")
+                exc.close()
+                if status not in _REDIRECT_CODES or not location:
+                    raise
+                final = urllib.parse.urljoin(current, location)
         except Exception as exc:
             logger.info(f"video_parser shortlink resolve failed: {type(exc).__name__} {url}")
+            _shortlink_cache_set(cache_key, None)
+            return None
+
+        # 检查重定向目标后才发下一跳请求，避免自动重定向触达内网。
+        if _host_is_blocked(_host_of(final)):
+            logger.warning(f"video_parser blocked private shortlink redirect: {url} -> {final}")
             _shortlink_cache_set(cache_key, None)
             return None
         if _platform_url_ok(final):
@@ -761,7 +797,34 @@ def _get_video_temp_dir() -> str:
     return temp_dir
 
 
-def _cleanup_stale_videos(temp_dir: str, max_age_seconds: int = 3600) -> None:
+def _new_video_temp_path(temp_dir: str, suffix: str = ".mp4") -> str:
+    """生成并预留唯一临时路径，避免同一秒并发解析覆盖文件。"""
+    path = os.path.join(temp_dir, f"vp_{os.getpid()}_{uuid.uuid4().hex}{suffix}")
+    # 独占创建并沿用下载文件的 umask，使共享卷中的适配器可读取。
+    with open(path, "xb"):
+        pass
+    return path
+
+
+_MAX_VIDEO_RETENTION_SECONDS = 12 * 3600
+_VIDEO_CLEANUP_MAX_AGE_SECONDS = 24 * 3600
+
+
+def _video_retention_seconds(size_bytes: int, duration_seconds: Optional[float]) -> int:
+    """按文件大小与视频时长估算上传保留时间，至少留出十分钟缓冲。"""
+    minimum_speed = 256 * 1024  # 保守估算：256 KiB/s
+    buffer_seconds = 600
+    upload_seconds = (max(0, size_bytes) + minimum_speed - 1) // minimum_speed
+    duration = max(0, int(duration_seconds or 0))
+    return min(
+        _MAX_VIDEO_RETENTION_SECONDS,
+        max(600, duration + buffer_seconds, upload_seconds + buffer_seconds),
+    )
+
+
+def _cleanup_stale_videos(
+    temp_dir: str, max_age_seconds: int = _VIDEO_CLEANUP_MAX_AGE_SECONDS
+) -> None:
     """清理超过 max_age_seconds 的残留临时视频文件（防止崩溃后累积）。"""
     now = time.time()
     try:
@@ -906,7 +969,7 @@ class VideoParserPlugin(Star):
             if is_platform_enabled(self.config, key)
         ]
         logger.info(
-            f"video_parser v0.3.33 initialized: "
+            f"video_parser v0.3.34 initialized: "
             f"api={self.parser_api_base_url} "
             f"max_size={self.video_max_size_mb}MB "
             f"login_poll_timeout={self.douyin_login_poll_timeout}s "
@@ -1293,10 +1356,10 @@ class VideoParserPlugin(Star):
 
     def _ffmpeg_compress_video(self, input_path: str, max_bytes: int) -> str:
         output_path = input_path + ".compressed.mp4"
+        keep_output = False
         try:
             probe = subprocess.run(
-                ["ffprobe", "-v", "quiet", "-print_format", "json",
-                 "-show_format", input_path],
+                ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", input_path],
                 capture_output=True, text=True, timeout=30,
             )
             if probe.returncode != 0:
@@ -1307,59 +1370,41 @@ class VideoParserPlugin(Star):
                 logger.warning("video_parser ffprobe duration is 0")
                 return input_path
 
-            target_bitrate_bps = (max_bytes * 8) / duration * 0.95
-            target_kbps = max(128, int(target_bitrate_bps / 1000))
-            logger.info(f"video_parser ffmpeg compress: input={os.path.basename(input_path)} "
-                        f"size={os.path.getsize(input_path)} bytes, target<={max_bytes} "
-                        f"bytes, target_bitrate={target_kbps}kbps, duration={duration:.1f}s")
-
-            cmd = [
-                "ffmpeg", "-y", "-i", input_path,
-                "-c:v", "libx264",
-                "-b:v", f"{target_kbps}k",
-                "-maxrate", f"{target_kbps}k",
-                "-bufsize", f"{target_kbps * 2}k",
-                "-c:a", "aac", "-b:a", "128k",
-                output_path,
+            target_kbps = max(128, int((max_bytes * 8 / duration * 0.95) / 1000))
+            base_cmd = [
+                "ffmpeg", "-y", "-i", input_path, "-c:v", "libx264",
+                "-b:v", f"{target_kbps}k", "-maxrate", f"{target_kbps}k",
+                "-bufsize", f"{target_kbps * 2}k", "-c:a", "aac", "-b:a", "128k",
             ]
-            result = subprocess.run(cmd, capture_output=True, timeout=300)
-            if result.returncode == 0 and os.path.exists(output_path):
-                compressed_size = os.path.getsize(output_path)
-                if compressed_size > max_bytes:
-                    cmd2 = [
-                        "ffmpeg", "-y", "-i", input_path,
-                        "-c:v", "libx264",
-                        "-b:v", f"{target_kbps}k",
-                        "-maxrate", f"{target_kbps}k",
-                        "-bufsize", f"{target_kbps * 2}k",
-                        "-vf", "scale=-2:720",
-                        "-c:a", "aac", "-b:a", "128k",
-                        output_path,
-                    ]
-                    result2 = subprocess.run(cmd2, capture_output=True, timeout=300)
-                    if result2.returncode != 0:
-                        logger.warning(f"video_parser ffmpeg 720p fallback failed: {result2.stderr.strip()[-200:]}")
-                        try:
-                            os.remove(output_path)
-                        except OSError:
-                            pass
-                        return input_path
-                try:
-                    os.remove(input_path)
-                except OSError:
-                    pass
-                return output_path
-            logger.warning(f"video_parser ffmpeg compress failed: {result.stderr.strip()[-300:]}")
+            for extra in ([], ["-vf", "scale=-2:720"]):
+                result = subprocess.run(
+                    [*base_cmd, *extra, output_path], capture_output=True, timeout=300
+                )
+                if result.returncode != 0 or not os.path.isfile(output_path):
+                    logger.warning(f"video_parser ffmpeg compress failed: {result.stderr.decode(errors='replace')[-300:]}")
+                    continue
+                if os.path.getsize(output_path) <= max_bytes:
+                    keep_output = True
+                    try:
+                        os.remove(input_path)
+                    except OSError:
+                        logger.warning("video_parser compressed, but original temp file cleanup failed")
+                    return output_path
+                logger.warning("video_parser ffmpeg output still exceeds limit; trying fallback")
+            return input_path
         except subprocess.TimeoutExpired:
             logger.warning("video_parser ffmpeg compress timeout")
-            try:
-                if os.path.exists(output_path):
-                    os.remove(output_path)
-            except OSError:
-                pass
+            return input_path
         except Exception as exc:
             logger.warning(f"video_parser ffmpeg compress error: {exc}")
-        return input_path
+            return input_path
+        finally:
+            # 仅保留最终通过大小校验并返回的文件。
+            if not keep_output and os.path.exists(output_path):
+                try:
+                    os.remove(output_path)
+                except OSError:
+                    pass
 
     async def _try_ffmpeg_compress(self, tmp_path: str, threshold: int) -> str:
         if not self._ffmpeg_available():
@@ -1563,9 +1608,8 @@ class VideoParserPlugin(Star):
         loop = asyncio.get_running_loop()
         temp_dir = _get_video_temp_dir()
         _cleanup_stale_videos(temp_dir)
-        tmp_path = os.path.join(
-            temp_dir,
-            f"vp_{int(time.time())}_{os.getpid()}_live{index}{_guess_video_suffix(live_photo_url)}",
+        tmp_path = _new_video_temp_path(
+            temp_dir, f"_live{index}{_guess_video_suffix(live_photo_url)}"
         )
         try:
             downloaded = await loop.run_in_executor(
@@ -1587,7 +1631,10 @@ class VideoParserPlugin(Star):
             segment: Any = File(name=os.path.basename(tmp_path), file=tmp_path)
         else:
             segment = Video.fromFileSystem(tmp_path)
-        asyncio.create_task(_delayed_remove(tmp_path))
+        duration = _probe_mp4_duration_seconds(tmp_path)
+        asyncio.create_task(
+            _delayed_remove(tmp_path, _video_retention_seconds(downloaded, duration))
+        )
         return segment
 
     async def _handle_album(self, event: AstrMessageEvent, data: Dict[str, Any]):
@@ -1737,7 +1784,7 @@ class VideoParserPlugin(Star):
         mirror_urls = data.get("video_url_list") or video_url
 
         try:
-            file_size = await self._get_remote_file_size(video_url)
+            file_size = await self._get_remote_file_size_any(mirror_urls)
         except Exception as exc:
             logger.warning(f"video_parser probe size failed: {exc}")
             yield event.plain_result("获取视频大小失败，无法直接发送，请尝试点击源链接观看。")
@@ -1748,9 +1795,7 @@ class VideoParserPlugin(Star):
         loop = asyncio.get_running_loop()
         temp_dir = _get_video_temp_dir()
         _cleanup_stale_videos(temp_dir)
-        tmp_path = os.path.join(
-            temp_dir, f"vp_{int(time.time())}_{os.getpid()}{_guess_video_suffix(video_url)}"
-        )
+        tmp_path = _new_video_temp_path(temp_dir, _guess_video_suffix(video_url))
 
         cover_url: Optional[str] = None
         if self.send_cover:
@@ -1802,7 +1847,9 @@ class VideoParserPlugin(Star):
                     f"视频大小为 {downloaded / (1024 * 1024):.2f}MB，"
                     f"超过 {self.video_max_size_mb}MB 限制，请尝试点击源链接观看。"
                 )
-                asyncio.create_task(_delayed_remove(tmp_path))
+                asyncio.create_task(
+                    _delayed_remove(tmp_path, _video_retention_seconds(downloaded, _probe_mp4_duration_seconds(tmp_path)))
+                )
                 return
 
         title = str(data.get("title") or "").strip()
@@ -1857,8 +1904,10 @@ class VideoParserPlugin(Star):
             else:
                 yield event.chain_result([Video.fromFileSystem(tmp_path)])
 
-        # 延迟清理临时文件，给 napcat 留出上传时间
-        asyncio.create_task(_delayed_remove(tmp_path))
+        # 按文件大小与时长保留本地媒体，避免适配器读取未完成就被删除。
+        asyncio.create_task(
+            _delayed_remove(tmp_path, _video_retention_seconds(downloaded, video_duration_s))
+        )
 
     async def _handle_video_official(self, event: AstrMessageEvent, data: Dict[str, Any]):
         """QQ 官方机器人视频：不使用合并转发，按独立开关逐条发送。"""
@@ -1867,7 +1916,7 @@ class VideoParserPlugin(Star):
         mirror_urls = data.get("video_url_list") or video_url
 
         try:
-            file_size = await self._get_remote_file_size(video_url)
+            file_size = await self._get_remote_file_size_any(mirror_urls)
         except Exception as exc:
             logger.warning(f"video_parser probe size failed (official): {exc}")
             yield event.plain_result("获取视频大小失败，无法直接发送，请尝试点击源链接观看。")
@@ -1877,9 +1926,7 @@ class VideoParserPlugin(Star):
         loop = asyncio.get_running_loop()
         temp_dir = _get_video_temp_dir()
         _cleanup_stale_videos(temp_dir)
-        tmp_path = os.path.join(
-            temp_dir, f"vp_{int(time.time())}_{os.getpid()}{_guess_video_suffix(video_url)}"
-        )
+        tmp_path = _new_video_temp_path(temp_dir, _guess_video_suffix(video_url))
 
         cover_url: Optional[str] = None
         if cfg.get("send_cover", True):
@@ -1924,7 +1971,10 @@ class VideoParserPlugin(Star):
                     f"视频大小为 {downloaded / (1024 * 1024):.2f}MB，"
                     f"超过 {self.video_max_size_mb}MB 限制，请尝试点击源链接观看。"
                 )
-                asyncio.create_task(_delayed_remove(tmp_path))
+                duration = _probe_mp4_duration_seconds(tmp_path)
+                asyncio.create_task(
+                    _delayed_remove(tmp_path, _video_retention_seconds(downloaded, duration))
+                )
                 return
 
         if cfg.get("send_title", True):
@@ -1936,10 +1986,12 @@ class VideoParserPlugin(Star):
                     f"作者: {empty_fallback(author, DEFAULT_UNKNOWN_AUTHOR)}"
                 )
 
+        duration = _probe_mp4_duration_seconds(tmp_path)
         yield event.chain_result([Video.fromFileSystem(tmp_path)])
 
-        # 延迟清理临时文件，给适配器留出上传时间
-        asyncio.create_task(_delayed_remove(tmp_path))
+        asyncio.create_task(
+            _delayed_remove(tmp_path, _video_retention_seconds(downloaded, duration))
+        )
 
     # ---- 核心解析逻辑 ----
 
@@ -1989,6 +2041,9 @@ class VideoParserPlugin(Star):
             raise
 
     async def _get_remote_file_size(self, file_url: str) -> int:
+        parsed = urllib.parse.urlparse(file_url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            raise ValueError("无效的视频地址")
         loop = asyncio.get_running_loop()
         timeout_seconds = self.request_timeout_ms / 1000.0
         errors: List[str] = []
@@ -2000,13 +2055,14 @@ class VideoParserPlugin(Star):
                     None,
                     lambda r=request: urllib.request.urlopen(r, timeout=timeout_seconds),
                 )
-                status_code = int(getattr(response, "status", 200))
-                if not 200 <= status_code < 300:
-                    raise RuntimeError(f"{method} failed: {status_code}")
-                file_size = parse_remote_file_size_from_headers(response.headers)
-                if file_size is not None:
-                    return file_size
-                raise RuntimeError(f"{method} missing size headers")
+                with response:
+                    status_code = int(getattr(response, "status", 200))
+                    if not 200 <= status_code < 300:
+                        raise RuntimeError(f"{method} failed: {status_code}")
+                    file_size = parse_remote_file_size_from_headers(response.headers)
+                    if file_size is not None:
+                        return file_size
+                    raise RuntimeError(f"{method} missing size headers")
             except urllib.error.HTTPError as exc:
                 errors.append(f"{method} HTTP {exc.code}")
             except urllib.error.URLError as exc:
@@ -2015,6 +2071,24 @@ class VideoParserPlugin(Star):
                 errors.append(str(exc))
 
         raise RuntimeError("; ".join(errors) or "failed to probe remote file size")
+
+    async def _get_remote_file_size_any(self, urls: Any) -> int:
+        """按镜像顺序探测大小；主镜像不可用时继续尝试备用镜像。"""
+        candidates = [urls] if isinstance(urls, str) else urls
+        if not isinstance(candidates, (list, tuple)):
+            candidates = []
+        seen = set()
+        errors = []
+        for value in candidates:
+            url = str(value or "").strip()
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            try:
+                return await self._get_remote_file_size(url)
+            except Exception as exc:
+                errors.append(f"{urllib.parse.urlsplit(url).hostname or 'unknown'}: {exc}")
+        raise RuntimeError("所有视频镜像均无法探测大小: " + "; ".join(errors))
 
 # ---- 自定义异常 ----
 
